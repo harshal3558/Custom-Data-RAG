@@ -5,7 +5,7 @@ import json
 import pandas as pd
 import mlflow
 from dataclasses import dataclass, field
-from typing import List, Dict
+from typing import List, Dict, Optional
 from langchain_core.prompts import ChatPromptTemplate
 from src.components.gateway import LLMGateway
 from src.exception import CustomException
@@ -38,7 +38,7 @@ class ModelEvaluatorConfig:
     output_dir: str = os.path.join("logs", "evaluation")
     results_file: str = os.path.join("logs", "evaluation", "evaluation_results.csv")
     mlflow_experiment: str = "RAG_Evaluation_Pipeline"
-    evaluator_model: str = "llama-3.1-8b-instant"# "llama-3.3-70b-versatile"
+    evaluator_model: str = os.getenv("GROQ_EVAL_MODEL", "openai/gpt-oss-20b")
     default_queries: List[str] = field(default_factory=lambda: [
         "What is the main topic of this document?",
         "Provide a summary of the key points.",
@@ -48,14 +48,16 @@ class ModelEvaluatorConfig:
 
 
 class ModelEvaluator:
-    def __init__(self):
+    def __init__(self, gateway: Optional[LLMGateway] = None):
         self.config = ModelEvaluatorConfig()
 
         # Use gateway to initialize ChatGroq
-        self.gateway = LLMGateway()
-        self.evaluator_llm = self.gateway.get_llm()
-        eval_prompt_template = ChatPromptTemplate.from_template(EVAL_PROMPT)
-        self.eval_chain = eval_prompt_template | self.evaluator_llm
+        self.gateway = gateway or LLMGateway()
+        self.eval_prompt_template = ChatPromptTemplate.from_template(EVAL_PROMPT)
+        try:
+            self.evaluator_llm = self.gateway.get_llm() if self.gateway.has_api_key else None
+        except Exception:
+            self.evaluator_llm = None
 
     def _parse_scores(self, raw_content: str) -> Dict[str, float]:
         """Extract JSON scores from the LLM evaluation response."""
@@ -75,11 +77,17 @@ class ModelEvaluator:
             "safety_score": None
         }
 
-    def evaluate_single(self, query: str, answer: str, context: str = "") -> Dict:
+    def evaluate_single(self, query: str, answer: str, context: str = "", gateway: Optional[LLMGateway] = None) -> Dict:
         """Run LLM-based evaluation for a single query-answer pair."""
+        gw = gateway or self.gateway
+        if not gw.has_api_key:
+            return {}
+
         logging.info(f"Evaluating query: {query}")
         try:
-            eval_result = self.gateway.invoke_with_retry(self.eval_chain, {
+            llm = gw.get_llm()
+            eval_chain = self.eval_prompt_template | llm
+            eval_result = gw.invoke_with_retry(eval_chain, {
                 "query": query,
                 "context": context if context else "Context retrieved from pipeline",
                 "answer": answer

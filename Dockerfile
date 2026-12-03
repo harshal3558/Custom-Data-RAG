@@ -22,9 +22,8 @@ COPY . .
 # Expose port for container execution
 EXPOSE 10000
 
-# Define environment variables for Flask
-ENV FLASK_APP=app.py
+# Define environment variables for FastAPI
 ENV PYTHONUNBUFFERED=1
 
 # Run the application using gunicorn bound to Render's PORT (defaults to 10000)
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 2 --timeout 120 app:app"]
+CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]

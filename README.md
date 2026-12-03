@@ -4,12 +4,12 @@
 ![Flask](https://img.shields.io/badge/Flask-2.0%2B-black?logo=flask&logoColor=white)
 ![LangChain](https://img.shields.io/badge/LangChain-Enabled-1C3C3C?logo=langchain&logoColor=white)
 ![Groq](https://img.shields.io/badge/Groq-Llama3--70B-orange)
-![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector%20Store-blue)
+![Qdrant](https://img.shields.io/badge/Qdrant-Vector%20Store-DC2626?logo=qdrant&logoColor=white)
 ![MLflow](https://img.shields.io/badge/MLflow-Tracking-0194E2?logo=mlflow&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED?logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-A production-grade, enterprise-ready **Retrieval-Augmented Generation (RAG)** system that turns PDFs into secure, interactive knowledge bases. Powered by **Llama 3 on Groq** (avg 1.44s E2E latency) and structured around an enterprise-grade pipeline including **Security**, **Guardrails**, **Governance**, **Observability**, and **Real-time LLM-as-a-judge Evaluation**.
+A production-grade, enterprise-ready **Retrieval-Augmented Generation (RAG)** system that turns PDFs into secure, interactive knowledge bases. Powered by **Llama 3 on Groq** (avg 1.44s E2E latency) with **Qdrant Vector Database**, structured around an enterprise pipeline including an **LLM API Gateway**, **Security**, **Guardrails**, **Governance**, **Observability**, and **Real-time LLM-as-a-judge Evaluation**.
 
 ---
 
@@ -32,7 +32,7 @@ A production-grade, enterprise-ready **Retrieval-Augmented Generation (RAG)** sy
 
 ## 📖 About the Project
 
-The **Custom RAG System** bridges the gap between static enterprise data and secure user queries. It features a robust pipeline that automates document ingestion, semantic chunking, and vector indexing. 
+The **Custom RAG System** bridges the gap between static enterprise data and secure user queries. It features a robust pipeline that automates document ingestion, semantic chunking, and high-performance vector indexing with **Qdrant**. 
 
 Whether you're processing technical manuals (like `DogTraining101.pdf` included in this repo) or dense research papers, the system retrieves only the most relevant sections to ground its AI responses, completely eliminating hallucinations.
 
@@ -40,10 +40,12 @@ Whether you're processing technical manuals (like `DogTraining101.pdf` included 
 
 ## ✨ Key Features
 - **Instant PDF Ingestion**: Upload documents via a web portal for automatic background indexing.
+- **Qdrant Vector Store**: High-performance persistent vector database with HNSW cosine similarity search.
+- **LLM API Gateway**: Centralized Groq LLM client featuring automated exponential back-off retry logic.
 - **Multi-Document Knowledge Base**: Index multiple PDFs and search across all of them simultaneously.
 - **Conversational Memory**: Session-scoped memory to manage multi-turn history.
 - **Query Rewriting**: Transforms conversational follow-up questions into standalone search queries.
-- **Similarity Threshold Filtering**: Automated noise reduction with configurable similarity scores (e.g., > 0.25) to ensure high-fidelity context.
+- **Similarity Threshold Filtering**: Automated noise reduction with configurable similarity scores (e.g., > 0.05) to ensure high-fidelity context.
 - **Real-time Performance Dashboard**: Integrated **MLflow** monitoring for tracking latencies and retrieval quality.
 - **Enterprise Middleware**: Built-in security, guardrails, governance policies, and observability.
 - **Premium UI**: Responsive Flask-driven frontend with Markdown support, chat history, and a dedicated **Knowledge Reset** button.
@@ -61,7 +63,9 @@ graph TD
     B -->|Sanitize & Injection Check| C[Conversational Memory]
     C -->|Construct Context| D[Input Guardrails]
     D -->|Safety Verification| E[Prediction Pipeline]
-    E -->|Retrieve & Generate| F[Output Guardrails]
+    E -->|Vector Search| V[(Qdrant Vector Store)]
+    E -->|Invoke via Backoff| GW[LLM API Gateway]
+    GW -->|Generate Answer| F[Output Guardrails]
     F -->|Filter Response| G[Governance Layer]
     G -->|Policy Check & Auditing| H[LLM-as-a-Judge Eval]
     H -->|Live Evaluation| I[Observability Layer]
@@ -71,10 +75,11 @@ graph TD
 1. **[Security Layer](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/security.py)**: Performs input sanitization, prompt injection scanning, and SHA-256 session ID hashing to protect database privacy.
 2. **[Conversational Memory](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/memory.py)**: Maintains conversation history locally per session.
 3. **[Guardrails](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/guardrails.py)**: Checks input and output against safety guidelines, raising `GuardrailViolation` on toxic or prohibited content.
-4. **[Prediction Pipeline](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/pipeline/prediction_pipeline.py)**: Performs semantic vector search on ChromaDB and constructs the prompt context for Llama 3 via Groq.
-5. **[Governance Layer](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/governance.py)**: Enforces corporate policies and maintains structured audit logs.
-6. **[Model Evaluator](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/model_evaluator.py)**: Performs live LLM-as-a-judge scoring on faithfulness, relevance, precision, and recall.
-7. **[Observability Layer](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/observability.py)**: Logs response latencies, token usage, and judge scores to a local JSONL dashboard and MLflow.
+4. **[Prediction Pipeline](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/pipeline/prediction_pipeline.py)**: Performs semantic vector search on **Qdrant** and prepares prompt context.
+5. **[LLM API Gateway](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/gateway.py)**: Single source of truth for LLM interactions with automatic exponential back-off retries for resilient inference.
+6. **[Governance Layer](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/governance.py)**: Enforces corporate policies and maintains structured audit logs.
+7. **[Model Evaluator](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/model_evaluator.py)**: Performs live LLM-as-a-judge scoring on faithfulness, relevance, precision, and recall.
+8. **[Observability Layer](file:///c:/Users/harsh/OneDrive/Desktop/Custom_RAG/src/components/observability.py)**: Logs response latencies, token usage, and judge scores to a local JSONL dashboard and MLflow.
 
 ---
 
@@ -83,9 +88,10 @@ graph TD
 | Category | Technologies |
 |----------|--------------|
 | **Core AI** | LangChain, Llama-3.3 (via Groq API) |
+| **LLM Gateway** | Centralized LLMGateway with Exponential Backoff Retries |
 | **Embeddings** | Sentence-Transformers (`all-MiniLM-L6-v2`) |
 | **Backend** | Python, Flask |
-| **Vector DB** | ChromaDB (Persistent) |
+| **Vector DB** | Qdrant (`qdrant-client` Persistent Local HNSW Cosine) |
 | **Document Processing** | PyMuPDF (Fitz), PyPDF |
 | **Observability & Tracking** | MLflow, DagsHub, JSONL Metrics |
 | **Middleware & Safety** | Custom Security, Guardrails, Governance Layers |
@@ -105,8 +111,8 @@ Custom_RAG/
 │   ├── components/         # Modular enterprise pipeline components
 │   │   ├── __init__.py
 │   │   ├── data_ingestion.py     # PDF loading and chunking
-│   │   ├── data_transformation.py # Vector embedding and indexing
-│   │   ├── gateway.py            # Standard input/output format gateway
+│   │   ├── data_transformation.py # Qdrant vector embedding and indexing
+│   │   ├── gateway.py            # LLM API Gateway with retry logic
 │   │   ├── governance.py         # Policy enforcement & auditing
 │   │   ├── guardrails.py         # Moderation & safety rules
 │   │   ├── memory.py             # Session-scoped conversation memory
@@ -115,13 +121,13 @@ Custom_RAG/
 │   │   └── security.py           # Sanitization & injection scanning
 │   ├── pipeline/           # High-level execution pipelines
 │   │   ├── __init__.py
-│   │   └── prediction_pipeline.py # RAG query logic (Retrieval + LLM)
+│   │   └── prediction_pipeline.py # RAG query logic (Qdrant + Gateway LLM)
 │   ├── utils.py            # Common helper functions
 │   ├── logger.py           # Custom logging utility
 │   └── exception.py        # Custom error handling
 ├── data/                   # Data Storage
 │   ├── uploads/            # Uploaded PDF files
-│   └── vector_store/       # Persistent ChromaDB collection
+│   └── vector_store/       # Persistent Qdrant vector store
 ├── templates/              # HTML frontend templates
 ├── static/                 # CSS/JS web assets
 ├── requirements.txt        # Backend dependencies

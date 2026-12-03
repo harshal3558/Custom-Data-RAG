@@ -9,10 +9,9 @@ Integrates MLflow Tracing via @mlflow.trace on core execution pathways.
 import os
 import sys
 import time
-import chromadb
+from typing import Optional, Any
 import mlflow
-from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
+from qdrant_client import QdrantClient
 from langchain_core.prompts import ChatPromptTemplate
 from dotenv import load_dotenv
 
@@ -25,14 +24,17 @@ load_dotenv()
 
 
 class PredictionPipeline:
-    def __init__(self):
+    def __init__(self, gateway: Optional[LLMGateway] = None):
         self.persist_directory = os.path.join('data', 'vector_store')
         self.collection_name = "pdf_documents"
         self.embedding_model_name = 'all-MiniLM-L6-v2'
 
         # LLM via gateway (handles key loading + retry)
-        self.gateway = LLMGateway()
-        self.llm = self.gateway.get_llm()
+        self.gateway = gateway or LLMGateway()
+        try:
+            self.llm = self.gateway.get_llm() if self.gateway.has_api_key else None
+        except Exception:
+            self.llm = None
 
         try:
             mlflow.set_experiment("RAG_Inference_Monitoring")
@@ -48,7 +50,7 @@ class PredictionPipeline:
     # ------------------------------------------------------------------
 
     @mlflow.trace(name="RAG_Prediction")
-    def predict(self, query: str, chat_history: list = None) -> dict:
+    def predict(self, query: str, chat_history: list = None, gateway: Optional[LLMGateway] = None) -> dict:
         """
         Run retrieval-augmented generation for *query*.
 
@@ -58,6 +60,7 @@ class PredictionPipeline:
         chat_history : Optional list[{"role": str, "content": str}] from
                        ConversationMemory or the request body. When provided
                        the query is first condensed into a standalone question.
+        gateway      : Optional active LLMGateway instance (e.g. with custom API key).
 
         Returns
         -------
@@ -72,88 +75,96 @@ class PredictionPipeline:
                     "sources": [],
                 }
 
-            client = chromadb.PersistentClient(
-                path=self.persist_directory,
-                settings=Settings(anonymized_telemetry=False),
-            )
-
+            client = QdrantClient(path=self.persist_directory)
             try:
-                collection = client.get_collection(
-                    name=self.collection_name,
-                    embedding_function=None,
-                )
-                if collection.count() == 0:
+                if not client.collection_exists(self.collection_name):
+                    return {
+                        "answer": "The document index has not been created yet. Please upload a PDF first.",
+                        "sources": [],
+                    }
+
+                count_res = client.count(collection_name=self.collection_name)
+                if count_res.count == 0:
                     return {
                         "answer": "The document index is currently empty. Please upload and index a PDF document first.",
                         "sources": [],
                     }
-            except Exception:
-                return {
-                    "answer": "The document collection has not been initialised. Please upload and index a document.",
-                    "sources": [],
-                }
 
-            start_time = time.time()
-            # MLflow run (best-effort)
-            active_run = None
-            try:
-                if mlflow.active_run():
-                    mlflow.end_run()
-                active_run = mlflow.start_run()
-                mlflow.log_param("query", query)
-                mlflow.log_param("embedding_model", self.embedding_model_name)
-            except Exception as me:
-                logging.warning(f"Could not start MLflow run: {me}")
+                active_gw = gateway or self.gateway
+                if not active_gw.has_api_key:
+                    raise ValueError(
+                        "No Groq API Key found. Please enter your Groq API key in the configuration bar to proceed."
+                    )
+                active_llm = active_gw.get_llm()
+
+                start_time = time.time()
+                # MLflow run (best-effort)
                 active_run = None
-
-            try:
-                # 1. Condense question using chat history
-                standalone_query = self._condense_query(query, chat_history or [])
-
-                # 2. Retrieval (Traced)
-                retrieval_start = time.time()
-                contexts, sources, avg_score = self._retrieve(collection, standalone_query)
-                retrieval_duration = time.time() - retrieval_start
-
-                # 3. LLM generation (Traced)
-                llm_start = time.time()
-                answer = self._generate_answer(contexts, standalone_query, chat_history)
-                llm_duration = time.time() - llm_start
-
-                total_duration = time.time() - start_time
-                estimated_tokens = (
-                    len("\n\n".join(contexts)) + len(query) + len(answer)
-                ) // 4
-
-                # Log metrics to MLflow
-                if active_run:
-                    try:
-                        mlflow.log_metric("retrieval_time_sec", retrieval_duration)
-                        mlflow.log_metric("llm_time_sec", llm_duration)
-                        mlflow.log_metric("total_time_sec", total_duration)
-                        mlflow.log_metric("mean_retrieval_score", avg_score)
-                        mlflow.log_metric("answer_length", len(answer))
-                        mlflow.log_metric("num_retrieved_docs", len(contexts))
-                        mlflow.log_metric("estimated_tokens", estimated_tokens)
-                    except Exception as e:
-                        logging.warning(f"Failed to log MLflow metrics: {e}")
-
-                return {
-                    "answer": answer,
-                    "sources": sources,
-                    "_meta": {
-                        "latency_sec": round(total_duration, 3),
-                        "num_docs": len(contexts),
-                        "avg_score": round(avg_score, 4),
-                        "estimated_tokens": estimated_tokens,
-                    },
-                }
-            finally:
-                if active_run and mlflow.active_run():
-                    try:
+                try:
+                    if mlflow.active_run():
                         mlflow.end_run()
-                    except Exception as e:
-                        logging.warning(f"Failed to end MLflow run: {e}")
+                    active_run = mlflow.start_run()
+                    mlflow.log_param("query", query)
+                    mlflow.log_param("embedding_model", self.embedding_model_name)
+                    mlflow.log_param("vector_store", "Qdrant")
+                except Exception as me:
+                    logging.warning(f"Could not start MLflow run: {me}")
+                    active_run = None
+
+                try:
+                    # 1. Condense question using chat history
+                    standalone_query = self._condense_query(
+                        query, chat_history or [], gateway=active_gw, llm=active_llm
+                    )
+
+                    # 2. Retrieval (Traced)
+                    retrieval_start = time.time()
+                    contexts, sources, avg_score = self._retrieve(client, standalone_query)
+                    retrieval_duration = time.time() - retrieval_start
+
+                    # 3. LLM generation (Traced)
+                    llm_start = time.time()
+                    answer = self._generate_answer(
+                        contexts, standalone_query, chat_history, gateway=active_gw, llm=active_llm
+                    )
+                    llm_duration = time.time() - llm_start
+
+                    total_duration = time.time() - start_time
+                    estimated_tokens = (
+                        len("\n\n".join(contexts)) + len(query) + len(answer)
+                    ) // 4
+
+                    # Log metrics to MLflow
+                    if active_run:
+                        try:
+                            mlflow.log_metric("retrieval_time_sec", retrieval_duration)
+                            mlflow.log_metric("llm_time_sec", llm_duration)
+                            mlflow.log_metric("total_time_sec", total_duration)
+                            mlflow.log_metric("mean_retrieval_score", avg_score)
+                            mlflow.log_metric("answer_length", len(answer))
+                            mlflow.log_metric("num_retrieved_docs", len(contexts))
+                            mlflow.log_metric("estimated_tokens", estimated_tokens)
+                        except Exception as e:
+                            logging.warning(f"Failed to log MLflow metrics: {e}")
+
+                    return {
+                        "answer": answer,
+                        "sources": sources,
+                        "_meta": {
+                            "latency_sec": round(total_duration, 3),
+                            "num_docs": len(contexts),
+                            "avg_score": round(avg_score, 4),
+                            "estimated_tokens": estimated_tokens,
+                        },
+                    }
+                finally:
+                    if active_run and mlflow.active_run():
+                        try:
+                            mlflow.end_run()
+                        except Exception as e:
+                            logging.warning(f"Failed to end MLflow run: {e}")
+            finally:
+                client.close()
 
         except Exception as e:
             raise CustomException(e, sys)
@@ -163,10 +174,14 @@ class PredictionPipeline:
     # ------------------------------------------------------------------
 
     @mlflow.trace(name="Condense_Query")
-    def _condense_query(self, query: str, chat_history: list) -> str:
+    def _condense_query(
+        self, query: str, chat_history: list, gateway: Optional[LLMGateway] = None, llm: Optional[Any] = None
+    ) -> str:
         """Rewrite a follow-up question as a standalone question using history."""
         if not chat_history:
             return query
+        gw = gateway or self.gateway
+        model = llm or self.llm or gw.get_llm()
         try:
             condense_prompt = ChatPromptTemplate.from_template("""
 Given the following conversation and a follow-up question, rephrase the follow-up question
@@ -181,54 +196,59 @@ Standalone Question:""")
             history_str = "\n".join(
                 f"{m['role']}: {m['content']}" for m in chat_history[-3:]
             )
-            chain = condense_prompt | self.llm
-            result = self.gateway.invoke_with_retry(
+            chain = condense_prompt | model
+            result = gw.invoke_with_retry(
                 chain, {"history": history_str, "question": query}
             )
             standalone = result.content.strip()
             logging.info(f"Condensed query: {standalone}")
             return standalone
         except Exception as e:
+            err_str = str(e).lower()
+            if "invalid groq api key" in err_str or "unauthorized" in err_str or "401" in err_str:
+                raise
             logging.warning(f"Query condensation failed, using original: {e}")
             return query
 
     @mlflow.trace(name="Retrieval", attributes={"n_results": 8})
-    def _retrieve(self, collection, query: str) -> tuple:
-        """Retrieve matching documents from the vector store."""
+    def _retrieve(self, client: QdrantClient, query: str) -> tuple:
+        """Retrieve matching documents from the Qdrant vector store."""
         try:
-            if collection.count() == 0:
+            count_res = client.count(collection_name=self.collection_name)
+            if count_res.count == 0:
                 return [], [], 0.0
         except Exception:
             return [], [], 0.0
 
         query_embedding = self.embedding_model.encode([query])[0]
-        n_results = min(8, max(1, collection.count()))
-        results = collection.query(
-            query_embeddings=[query_embedding.tolist()],
-            n_results=n_results,
-            include=['documents', 'distances', 'metadatas'],
+        n_results = min(8, max(1, count_res.count))
+        response = client.query_points(
+            collection_name=self.collection_name,
+            query=query_embedding.tolist(),
+            limit=n_results,
+            with_payload=True,
         )
 
-        if not results or not results.get('documents') or not results['documents'][0]:
+        if not response or not response.points:
             return [], [], 0.0
 
-        contexts   = results['documents'][0]
-        distances  = results['distances'][0]
-        metadatas  = results['metadatas'][0]
-
         filtered_contexts, sources = [], []
-        for ctx, dist, meta in zip(contexts, distances, metadatas):
-            score = max(0.0, 1 - dist)
+        all_contexts, all_sources = [], []
+        for point in response.points:
+            ctx = point.payload.get("page_content", "") if point.payload else ""
+            meta = point.payload.get("metadata", {}) if point.payload else {}
+            score = float(point.score) if point.score is not None else 0.0
+
+            all_contexts.append(ctx)
+            all_sources.append({"content": ctx, "metadata": meta, "score": score})
             if score > 0.05:
                 filtered_contexts.append(ctx)
                 sources.append({"content": ctx, "metadata": meta, "score": score})
 
         # Fallback: If strict threshold filtered out all chunks, take top candidates
-        if not filtered_contexts and contexts:
-            for ctx, dist, meta in zip(contexts[:4], distances[:4], metadatas[:4]):
-                score = max(0.0, 1 - dist)
-                filtered_contexts.append(ctx)
-                sources.append({"content": ctx, "metadata": meta, "score": score})
+        if not filtered_contexts and all_contexts:
+            filtered_contexts = all_contexts[:4]
+            sources = all_sources[:4]
 
         avg_score = (
             sum(s['score'] for s in sources) / len(sources) if sources else 0.0
@@ -236,7 +256,9 @@ Standalone Question:""")
         return filtered_contexts, sources, avg_score
 
     @mlflow.trace(name="LLM_Generation")
-    def _generate_answer(self, contexts: list, query: str, chat_history: list) -> str:
+    def _generate_answer(
+        self, contexts: list, query: str, chat_history: list, gateway: Optional[LLMGateway] = None, llm: Optional[Any] = None
+    ) -> str:
         """Generate response answer using LLM."""
         if not contexts:
             return (
@@ -276,8 +298,10 @@ User Question: {question}
 
 Direct Answer:""")
 
-        chain = prompt | self.llm
-        response = self.gateway.invoke_with_retry(
+        gw = gateway or self.gateway
+        model = llm or self.llm or gw.get_llm()
+        chain = prompt | model
+        response = gw.invoke_with_retry(
             chain,
             {"context": context_text, "question": query, "history": history_text},
         )

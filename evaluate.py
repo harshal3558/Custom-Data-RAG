@@ -1,5 +1,6 @@
 import os
 import sys
+from src.components.gateway import LLMGateway
 from src.components.model_evaluator import ModelEvaluator
 from src.pipeline.prediction_pipeline import PredictionPipeline
 from src.logger import logging
@@ -7,8 +8,9 @@ from src.logger import logging
 def run_offline_evaluation():
     logging.info("Starting Offline RAG Evaluation using ModelEvaluator...")
     try:
-        pipeline = PredictionPipeline()
-        evaluator = ModelEvaluator()
+        gateway = LLMGateway()
+        pipeline = PredictionPipeline(gateway=gateway)
+        evaluator = ModelEvaluator(gateway=gateway)
         
         # Runs the evaluation loop, logs metrics to MLflow, and saves the CSV results
         results_file = evaluator.initiate_model_evaluation(pipeline=pipeline)

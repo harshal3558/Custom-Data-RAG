@@ -37,15 +37,48 @@ class LLMGateway:
     result  = gateway.invoke_with_retry(chain, {"query": "..."})
     """
 
-    def __init__(self, config: Optional[GatewayConfig] = None):
+    def __init__(self, config: Optional[GatewayConfig] = None, api_key: Optional[str] = None):
         self.config = config or GatewayConfig()
         self._llm: Optional[ChatGroq] = None
+        self._custom_api_key = api_key.strip() if api_key else ""
         self._load_api_key()
         logging.info(f"LLMGateway initialised (model={self._model_name()}).")
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @property
+    def has_api_key(self) -> bool:
+        """Check if an API key is available."""
+        return bool(self._api_key and len(self._api_key.strip()) > 0)
+
+    @staticmethod
+    def validate_api_key(key: str) -> tuple[bool, str]:
+        """
+        Validate whether the given API key is authentic and active by doing
+        a lightweight test call via the Groq client (which is the currently
+        configured provider). Returns (is_valid: bool, message: str).
+        """
+        clean_key = (key or "").strip().strip('"').strip("'")
+        if not clean_key:
+            return False, "API key cannot be empty. Please enter a valid API key."
+
+        try:
+            import groq
+            client = groq.Groq(api_key=clean_key, timeout=10.0)
+            # Fast test call: list available models
+            client.models.list()
+            return True, "API key is valid and active!"
+        except Exception as e:
+            err_msg = str(e)
+            err_lower = err_msg.lower()
+            if "401" in err_msg or "invalid_api_key" in err_lower or "authentication" in err_lower:
+                return False, "Invalid API Key: The provided key was rejected (401 Unauthorized). Please check and try again."
+            elif "rate_limit" in err_lower or "429" in err_msg:
+                return False, "Rate limit reached or quota exceeded on this API Key."
+            else:
+                return False, f"API Key verification failed: {err_msg}"
 
     def get_llm(self) -> ChatGroq:
         """Return a configured ChatGroq instance (singleton per gateway)."""
@@ -56,6 +89,7 @@ class LLMGateway:
     def invoke_with_retry(self, chain: Any, inputs: dict) -> Any:
         """
         Invoke a LangChain chain with exponential back-off retry.
+        Fails fast without retrying on authentication/authorization errors.
 
         Parameters
         ----------
@@ -68,8 +102,14 @@ class LLMGateway:
 
         Raises
         ------
-        CustomException after max_retries exhausted.
+        ValueError on missing or invalid API keys.
+        CustomException after max_retries exhausted for transient errors.
         """
+        if not self.has_api_key:
+            raise ValueError(
+                "No API Key found. Please enter your LLM API key in the configuration bar to proceed."
+            )
+
         delay = self.config.retry_base_delay
         last_exc: Optional[Exception] = None
 
@@ -78,6 +118,16 @@ class LLMGateway:
                 return chain.invoke(inputs)
             except Exception as exc:
                 last_exc = exc
+                err_str = str(exc).lower()
+
+                # Fail fast on authentication/credential errors (retrying will not fix an invalid key)
+                if "401" in err_str or "invalid_api_key" in err_str or "authenticationerror" in err_str or "invalid api key" in err_str:
+                    logging.error(f"Authentication error during LLM invocation: {exc}")
+                    raise ValueError(
+                        "Invalid API Key: The key was rejected (401 Unauthorized). "
+                        "Please verify or update your API key in the settings above."
+                    ) from exc
+
                 if attempt < self.config.max_retries:
                     logging.warning(
                         f"LLM invoke attempt {attempt}/{self.config.max_retries} failed: {exc}. "
@@ -95,19 +145,27 @@ class LLMGateway:
     # ------------------------------------------------------------------
 
     def _load_api_key(self) -> None:
+        if self._custom_api_key:
+            self._api_key = self._custom_api_key
+            logging.info(f"Custom user GROQ_API_KEY provided (starts: {self._api_key[:4]}… ends: {self._api_key[-4:]})")
+            return
+
         raw = os.getenv("GROQ_API_KEY", "")
         api_key = raw.strip().strip('"').strip("'")
         if not api_key:
-            logging.error("GROQ_API_KEY not found in environment variables.")
+            logging.warning("GROQ_API_KEY not found in environment variables.")
         else:
-            os.environ["GROQ_API_KEY"] = api_key
-            logging.info(f"GROQ_API_KEY loaded (starts: {api_key[:4]}… ends: {api_key[-4:]})")
+            logging.info(f"GROQ_API_KEY loaded from environment (starts: {api_key[:4]}… ends: {api_key[-4:]})")
         self._api_key = api_key
 
     def _model_name(self) -> str:
-        return self.config.model_name or os.getenv("GROQ_MODEL_NAME", "llama-3.3-70b-versatile")
+        return self.config.model_name or os.getenv("GROQ_MODEL_NAME", "openai/gpt-oss-120b")
 
     def _build_llm(self) -> ChatGroq:
+        if not self._api_key:
+            raise ValueError(
+                "API Key is missing. Please provide a valid API key in the configuration bar."
+            )
         try:
             return ChatGroq(
                 api_key=self._api_key,

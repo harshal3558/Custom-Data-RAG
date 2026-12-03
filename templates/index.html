@@ -7,12 +7,16 @@
     <title>AI Document Assistant | RAG System</title>
 
     <!-- Static CSS -->
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="/static/style.css">
 
     <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
+
     <!-- Font Awesome -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+
     <!-- Marked.js for Markdown -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
@@ -24,13 +28,31 @@
                 <i class="fa-solid fa-brain-circuit"></i>
                 <h1>Custom <span class="gradient-text">RAG</span> Assistant</h1>
             </div>
-            <p class="subtitle">Upload a PDF and talk to your data in seconds.</p>
-            <div class="header-actions">
-                <button class="btn btn-outline" id="reset-db-btn" title="Clear all indexed documents">
-                    <i class="fa-solid fa-trash-can"></i> Reset Knowledge Base
-                </button>
-            </div>
+            <p class="subtitle">Upload a PDF and talk to your data with lightning-fast Groq inference.</p>
         </header>
+
+        <!-- API Key Section -->
+        <div class="api-key-section">
+            <div class="api-key-header" id="api-key-toggle">
+                <i class="fa-solid fa-key"></i>
+                <span>LLM API Key</span>
+                <span class="api-key-status" id="api-key-status-badge">Checking...</span>
+                <i class="fa-solid fa-chevron-down toggle-icon" id="toggle-chevron"></i>
+            </div>
+            <div class="api-key-body hidden" id="api-key-body">
+                <p class="api-key-desc">Enter your API key for the LLM provider configured on the server (e.g. Groq, OpenAI).</p>
+                <div class="api-key-input-row">
+                    <input type="password" id="custom-api-key" placeholder="Enter your API key..." autocomplete="off" />
+                    <button class="btn btn-primary api-btn" id="save-key-btn">
+                        <i class="fa-solid fa-floppy-disk"></i> Save
+                    </button>
+                    <button class="btn btn-outline api-btn" id="clear-key-btn">
+                        <i class="fa-solid fa-trash"></i> Clear
+                    </button>
+                </div>
+                <div id="key-feedback-msg" class="api-feedback"></div>
+            </div>
+        </div>
 
         <main>
             <!-- Upload Section -->
@@ -43,7 +65,7 @@
                     <p>Start by providing a document for context.</p>
                     <div class="drop-zone" id="drop-zone">
                         <input type="file" id="file-input" hidden accept=".pdf">
-                        <p id="file-name-display">Drag & Drop or <span>Browse</span></p>
+                        <p id="file-name-display">Drag &amp; Drop or <span>Browse</span></p>
                     </div>
                     <button class="btn btn-primary" id="upload-btn">
                         <i class="fa-solid fa-cloud-arrow-up"></i> Index Document
@@ -54,6 +76,9 @@
 
             <!-- Chat Section -->
             <section id="chat-section" class="hidden">
+                <button class="btn btn-outline back-btn" id="back-to-upload-btn">
+                    <i class="fa-solid fa-arrow-left"></i> Upload New Document
+                </button>
                 <div class="card chat-card">
                     <div class="chat-header">
                         <span class="status-indicator"></span>
@@ -75,7 +100,10 @@
         </main>
 
         <footer>
-            <p>&copy; 2026 Custom RAG Powered by Groq & ChromaDB</p>
+            <button class="btn btn-outline" id="reset-db-btn">
+                <i class="fa-solid fa-trash-can"></i> Reset Knowledge Base
+            </button>
+            <p>&copy; 2026 Custom RAG Powered by Groq &amp; Qdrant</p>
         </footer>
     </div>
 
@@ -90,10 +118,90 @@
         const sendBtn = document.getElementById('send-btn');
         const statusMsg = document.getElementById('upload-status');
         const resetBtn = document.getElementById('reset-db-btn');
+        const backToUploadBtn = document.getElementById('back-to-upload-btn');
+
+        // API Key Elements
+        const apiKeyToggle = document.getElementById('api-key-toggle');
+        const apiKeyBody = document.getElementById('api-key-body');
+        const toggleChevron = document.getElementById('toggle-chevron');
+        const customApiKeyInput = document.getElementById('custom-api-key');
+        const saveKeyBtn = document.getElementById('save-key-btn');
+        const clearKeyBtn = document.getElementById('clear-key-btn');
+        const keyFeedbackMsg = document.getElementById('key-feedback-msg');
+        const apiKeyStatusBadge = document.getElementById('api-key-status-badge');
 
         let selectedFile = null;
         let chatHistory = [];
 
+        // ── API Key Section Toggle ─────────────────────────────────────
+        apiKeyToggle.onclick = () => {
+            apiKeyBody.classList.toggle('hidden');
+            toggleChevron.classList.toggle('rotated');
+        };
+
+        function setKeyFeedback(message, type = 'info') {
+            keyFeedbackMsg.style.color = type === 'error' ? '#ff4d4d' : (type === 'success' ? '#2ecc71' : '#ccc');
+            keyFeedbackMsg.innerHTML = message;
+        }
+
+        async function fetchKeyStatus() {
+            try {
+                const res = await fetch('/api/key-status');
+                const data = await res.json();
+                if (data.status === 'custom') {
+                    apiKeyStatusBadge.textContent = '✓ Custom Key Active';
+                    apiKeyStatusBadge.className = 'api-key-status status-active';
+                } else if (data.status === 'default') {
+                    apiKeyStatusBadge.textContent = '⚡ Server Key';
+                    apiKeyStatusBadge.className = 'api-key-status status-default';
+                } else {
+                    apiKeyStatusBadge.textContent = '⚠ No Key';
+                    apiKeyStatusBadge.className = 'api-key-status status-missing';
+                }
+                const localKey = localStorage.getItem('custom_groq_api_key');
+                if (localKey && !customApiKeyInput.value) {
+                    customApiKeyInput.value = localKey;
+                }
+            } catch (err) {
+                apiKeyStatusBadge.textContent = 'Error';
+            }
+        }
+
+        saveKeyBtn.onclick = async () => {
+            const rawKey = customApiKeyInput.value.trim();
+            if (!rawKey) { setKeyFeedback("Enter a key first", "error"); return; }
+            saveKeyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+            try {
+                const res = await fetch('/api/verify-key', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ api_key: rawKey })
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    localStorage.setItem('custom_groq_api_key', rawKey);
+                    setKeyFeedback("Key saved & verified successfully!", 'success');
+                    fetchKeyStatus();
+                    setTimeout(() => { apiKeyBody.classList.add('hidden'); toggleChevron.classList.remove('rotated'); }, 1200);
+                } else {
+                    setKeyFeedback(data.error || "Invalid API Key", 'error');
+                }
+            } catch (err) {
+                setKeyFeedback("Connection error", 'error');
+            } finally {
+                saveKeyBtn.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> Save';
+            }
+        };
+
+        clearKeyBtn.onclick = async () => {
+            customApiKeyInput.value = '';
+            localStorage.removeItem('custom_groq_api_key');
+            try { await fetch('/api/clear-key', { method: 'POST' }); } catch (e) {}
+            fetchKeyStatus();
+            setKeyFeedback("Key cleared.", 'info');
+        };
+
+        // ── File Upload ────────────────────────────────────────────────
         dropZone.onclick = () => fileInput.click();
 
         fileInput.onchange = (e) => {
@@ -112,19 +220,16 @@
 
             statusMsg.innerText = "Indexing document... Please wait.";
             statusMsg.style.color = "#6c5ce7";
+            uploadBtn.disabled = true;
 
             const formData = new FormData();
             formData.append('file', selectedFile);
 
             try {
-                const response = await fetch('/upload', {
-                    method: 'POST',
-                    body: formData
-                });
-
+                const response = await fetch('/upload', { method: 'POST', body: formData });
                 const result = await response.json();
 
-                if (result.success) {
+                if (response.ok && result.success) {
                     chatHistory = [];
                     chatBox.innerHTML = `
                         <div class="message bot-message">
@@ -138,13 +243,26 @@
                         chatSection.classList.add('fade-in');
                     }, 300);
                 } else {
-                    statusMsg.innerText = "Indexing failed: " + result.error;
+                    statusMsg.innerText = "Indexing failed: " + (result.error || result.detail);
+                    statusMsg.style.color = "#ff4d4d";
                 }
             } catch (err) {
                 statusMsg.innerText = "An error occurred: " + err.message;
+                statusMsg.style.color = "#ff4d4d";
+            } finally {
+                uploadBtn.disabled = false;
             }
         };
 
+        // ── Back Button ────────────────────────────────────────────────
+        backToUploadBtn.onclick = () => {
+            chatSection.classList.add('hidden');
+            uploadSection.style.display = '';
+            uploadSection.classList.remove('fade-out');
+            uploadSection.classList.add('fade-in');
+        };
+
+        // ── Chat ───────────────────────────────────────────────────────
         const sendMessage = async () => {
             const query = userQueryInput.value.trim();
             if (!query) return;
@@ -154,27 +272,29 @@
 
             const loadingMsgId = appendMessage('...', 'bot-message loading');
 
+            const activeCustomKey = (customApiKeyInput.value || localStorage.getItem('custom_groq_api_key') || '').trim();
+            const headers = { 'Content-Type': 'application/json' };
+            if (activeCustomKey) headers['X-Groq-API-Key'] = activeCustomKey;
+
             try {
                 const response = await fetch('/query', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
-                        query: query,
-                        history: chatHistory 
-                    })
+                    headers: headers,
+                    body: JSON.stringify({ query: query, api_key: activeCustomKey || null, history: chatHistory })
                 });
 
                 const result = await response.json();
 
-                // Update history
                 chatHistory.push({ role: 'user', content: query });
-                if (result.answer) {
-                    chatHistory.push({ role: 'assistant', content: result.answer });
-                }
+                if (result.answer) chatHistory.push({ role: 'assistant', content: result.answer });
 
                 const loadingMsg = document.getElementById(loadingMsgId);
-                loadingMsg.innerHTML = `<div class="markdown-content">${marked.parse(result.answer || result.error || "No response")}</div>`;
-                
+                if (result.error) {
+                    loadingMsg.innerHTML = `<span style="color:#ff4d4d">Error: ${result.error}</span>`;
+                    if (result.error.includes("API")) { apiKeyBody.classList.remove('hidden'); toggleChevron.classList.add('rotated'); }
+                } else {
+                    loadingMsg.innerHTML = `<div class="markdown-content">${marked.parse(result.answer || "No response")}</div>`;
+                }
                 loadingMsg.classList.remove('loading');
                 chatBox.scrollTop = chatBox.scrollHeight;
             } catch (err) {
@@ -190,33 +310,24 @@
             const msgDiv = document.createElement('div');
             msgDiv.className = 'message ' + className;
             msgDiv.id = msgId;
-            msgDiv.innerHTML = className.includes('user-message') ? text : text;
+            msgDiv.innerHTML = text;
             chatBox.appendChild(msgDiv);
             chatBox.scrollTop = chatBox.scrollHeight;
             return msgId;
         };
 
         sendBtn.onclick = sendMessage;
-        userQueryInput.onkeypress = (e) => {
-            if (e.key === 'Enter') sendMessage();
-        };
+        userQueryInput.onkeypress = (e) => { if (e.key === 'Enter') sendMessage(); };
 
         resetBtn.onclick = async () => {
             if (!confirm("Are you sure you want to delete ALL indexed documents? This cannot be undone.")) return;
-            
             resetBtn.disabled = true;
             resetBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Resetting...';
-
             try {
                 const response = await fetch('/reset', { method: 'POST' });
                 const result = await response.json();
-                
-                if (result.success) {
-                    alert(result.success);
-                    window.location.reload(); // Refresh to clear chat state
-                } else {
-                    alert("Error: " + result.error);
-                }
+                if (result.success) { alert(result.success); window.location.reload(); }
+                else { alert("Error: " + result.error); }
             } catch (err) {
                 alert("An error occurred: " + err.message);
             } finally {
@@ -224,6 +335,8 @@
                 resetBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i> Reset Knowledge Base';
             }
         };
+
+        window.addEventListener('DOMContentLoaded', fetchKeyStatus);
     </script>
 </body>
 

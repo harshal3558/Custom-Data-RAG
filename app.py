@@ -1,20 +1,33 @@
 import os
 import sys
 import time
+import uuid
+import shutil
 from dotenv import load_dotenv
 
-# Load environment at the very top
-load_dotenv()
+# ── Project root ── anchor CWD so all relative paths work regardless of
+# where uvicorn/gunicorn is launched from.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(BASE_DIR)
 
-from flask import Flask, render_template, request, jsonify, session
-from werkzeug.utils import secure_filename
+# Load environment at the very top
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+from fastapi import FastAPI, Request, UploadFile, File, HTTPException
+from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.templating import Jinja2Templates
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
+from pydantic import BaseModel
+from typing import Optional
 
 # Core pipeline
 from src.components.data_ingestion import DataIngestion
 from src.components.data_transformation import DataTransformation
+from src.components.gateway import LLMGateway
 from src.pipeline.prediction_pipeline import PredictionPipeline
 
-# New enterprise components
+# Enterprise components
 from src.components.memory import ConversationMemory
 from src.components.guardrails import Guardrails, GuardrailViolation
 from src.components.governance import GovernanceLayer
@@ -25,20 +38,31 @@ from src.components.model_evaluator import ModelEvaluator
 from src.exception import CustomException
 from src.logger import logging
 
-app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", os.urandom(24).hex())
+# ------------------------------------------------------------------
+# App & Middleware
+# ------------------------------------------------------------------
+app = FastAPI(title="Custom RAG API")
+
+SECRET_KEY = os.getenv("FLASK_SECRET_KEY", os.urandom(24).hex())
+app.add_middleware(SessionMiddleware, secret_key=SECRET_KEY, max_age=86400)
+
+# ------------------------------------------------------------------
+# Static files & Templates
+# ------------------------------------------------------------------
+app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
 
 # ------------------------------------------------------------------
 # Config
 # ------------------------------------------------------------------
-UPLOAD_FOLDER = os.path.join('data', 'uploads')
+UPLOAD_FOLDER = os.path.join(BASE_DIR, "data", "uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 32 MB
+MAX_UPLOAD_SIZE = 32 * 1024 * 1024  # 32 MB
 
 # ------------------------------------------------------------------
-# Lazy-Loaded Singletons (Prevents Gunicorn startup timeout)
+# Lazy-Loaded Singletons
 # ------------------------------------------------------------------
+_gateway = None
 _memory = None
 _guardrails = None
 _governance = None
@@ -47,11 +71,20 @@ _observability = None
 _prediction_pipeline = None
 _evaluator = None
 
+
+def get_gateway():
+    global _gateway
+    if _gateway is None:
+        _gateway = LLMGateway()
+    return _gateway
+
+
 def get_memory():
     global _memory
     if _memory is None:
         _memory = ConversationMemory()
     return _memory
+
 
 def get_guardrails():
     global _guardrails
@@ -59,11 +92,13 @@ def get_guardrails():
         _guardrails = Guardrails()
     return _guardrails
 
+
 def get_governance():
     global _governance
     if _governance is None:
         _governance = GovernanceLayer()
     return _governance
+
 
 def get_security():
     global _security
@@ -71,114 +106,235 @@ def get_security():
         _security = SecurityLayer()
     return _security
 
+
 def get_observability():
     global _observability
     if _observability is None:
         _observability = ObservabilityLayer()
     return _observability
 
+
 def get_prediction_pipeline():
     global _prediction_pipeline
     if _prediction_pipeline is None:
-        _prediction_pipeline = PredictionPipeline()
+        _prediction_pipeline = PredictionPipeline(gateway=get_gateway())
     return _prediction_pipeline
+
 
 def get_evaluator():
     global _evaluator
     if _evaluator is None:
-        _evaluator = ModelEvaluator()
+        _evaluator = ModelEvaluator(gateway=get_gateway())
     return _evaluator
+
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
 
 def allowed_file(filename: str) -> bool:
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() == 'pdf'
+    return "." in filename and filename.rsplit(".", 1)[1].lower() == "pdf"
 
-def _get_session_id() -> str:
-    if 'sid' not in session:
-        import uuid
-        session['sid'] = str(uuid.uuid4())
-    return session['sid']
+
+def _get_session_id(request: Request) -> str:
+    """Return (and persist) a stable session UUID."""
+    sid = request.session.get("sid")
+    if not sid:
+        sid = str(uuid.uuid4())
+        request.session["sid"] = sid
+    return sid
+
+
+# ------------------------------------------------------------------
+# Request / Response schemas
+# ------------------------------------------------------------------
+
+class QueryRequest(BaseModel):
+    query: str = ""
+    api_key: Optional[str] = None
+
+
+class ApiKeyVerifyRequest(BaseModel):
+    api_key: str = ""
+
 
 # ------------------------------------------------------------------
 # Routes
 # ------------------------------------------------------------------
 
-@app.route('/')
-def index():
-    return render_template('index.html')
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    return templates.TemplateResponse(request, "index.html")
 
 
-@app.route('/health', methods=['GET'])
-def health():
+@app.get("/health")
+async def health():
     try:
         status = get_observability().health_check()
         http_code = 200 if status.get("overall") == "healthy" else 207
-        return jsonify(status), http_code
+        return JSONResponse(content=status, status_code=http_code)
     except Exception as e:
-        return jsonify({"overall": "error", "detail": str(e)}), 500
+        return JSONResponse(content={"overall": "error", "detail": str(e)}, status_code=500)
 
 
-@app.route('/upload', methods=['POST'])
-def upload_file():
+@app.get("/api/key-status")
+async def get_key_status(request: Request):
+    """Check the current API key status (custom in session vs system default)."""
+    custom_key = request.session.get("custom_groq_api_key", "").strip()
+    env_key = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
+    
+    if custom_key:
+        preview = f"{custom_key[:4]}...{custom_key[-4:]}" if len(custom_key) >= 8 else "***"
+        return {
+            "status": "custom",
+            "has_key": True,
+            "is_custom": True,
+            "preview": preview,
+            "message": "Custom user Groq API key is active."
+        }
+    elif env_key:
+        preview = f"{env_key[:4]}...{env_key[-4:]}" if len(env_key) >= 8 else "***"
+        return {
+            "status": "default",
+            "has_key": True,
+            "is_custom": False,
+            "preview": preview,
+            "message": "Using server default Groq API key."
+        }
+    else:
+        return {
+            "status": "missing",
+            "has_key": False,
+            "is_custom": False,
+            "preview": None,
+            "message": "No Groq API key found. Please provide an API key."
+        }
+
+
+@app.post("/api/verify-key")
+async def verify_api_key(request: Request, body: ApiKeyVerifyRequest):
+    """Validate a user-provided Groq API key and save it to session upon success."""
+    raw_key = (body.api_key or "").strip().strip('"').strip("'")
+    if not raw_key:
+        return JSONResponse(
+            content={"success": False, "error": "API Key is empty. Please enter your Groq API key."},
+            status_code=400
+        )
+    
+    is_valid, message = LLMGateway.validate_api_key(raw_key)
+    if is_valid:
+        request.session["custom_groq_api_key"] = raw_key
+        preview = f"{raw_key[:4]}...{raw_key[-4:]}" if len(raw_key) >= 8 else "***"
+        logging.info(f"Custom Groq API key verified and stored in session ({preview}).")
+        return {
+            "success": True,
+            "message": message,
+            "preview": preview
+        }
+    else:
+        logging.warning(f"Groq API key verification failed: {message}")
+        return JSONResponse(
+            content={"success": False, "error": message},
+            status_code=400
+        )
+
+
+@app.post("/api/clear-key")
+async def clear_api_key(request: Request):
+    """Remove user's custom API key from session, reverting to server default if available."""
+    request.session.pop("custom_groq_api_key", None)
+    env_key = os.getenv("GROQ_API_KEY", "").strip()
+    return {
+        "success": True,
+        "message": "Custom API key removed. Reverted to server default." if env_key else "Custom API key removed.",
+        "has_default_key": bool(env_key)
+    }
+
+
+@app.post("/upload")
+async def upload_file(request: Request, file: UploadFile = File(...)):
     try:
-        session_id = _get_session_id()
+        session_id = _get_session_id(request)
         # Clear previous chat memory for this session when uploading a new document
         get_memory().clear(session_id)
 
-        if 'file' not in request.files:
-            return jsonify({"error": "No file part"}), 400
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="No selected file")
 
-        file = request.files['file']
-        if file.filename == '':
-            return jsonify({"error": "No selected file"}), 400
+        if not allowed_file(file.filename):
+            raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
 
-        if file and allowed_file(file.filename):
-            filename = secure_filename(file.filename)
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            file.save(file_path)
+        # Guard against oversized uploads
+        contents = await file.read()
+        if len(contents) > MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail="File too large. Maximum size is 32 MB.")
 
-            logging.info(f"File saved to {file_path}. Starting ingestion…")
+        # Sanitise filename (replicate werkzeug.secure_filename behaviour)
+        safe_name = os.path.basename(file.filename).replace(" ", "_")
+        file_path = os.path.join(UPLOAD_FOLDER, safe_name)
 
-            ingestion = DataIngestion()
-            chunks = ingestion.initiate_data_ingestion(file_path)
+        with open(file_path, "wb") as f:
+            f.write(contents)
 
-            if not chunks:
-                return jsonify({
-                    "error": "No text could be extracted from the PDF. It might be scanned or empty."
-                }), 400
+        logging.info(f"File saved to {file_path}. Starting ingestion…")
 
-            transformation = DataTransformation()
-            transformation.initiate_data_transformation(chunks, clear_existing=True)
+        ingestion = DataIngestion()
+        chunks = ingestion.initiate_data_ingestion(file_path)
 
-            return jsonify({"success": f"File '{filename}' uploaded and indexed successfully!"})
-        else:
-            return jsonify({"error": "Only PDF files are allowed."}), 400
+        if not chunks:
+            return JSONResponse(
+                content={"error": "No text could be extracted from the PDF. It might be scanned or empty."},
+                status_code=400,
+            )
 
+        transformation = DataTransformation()
+        transformation.initiate_data_transformation(chunks, clear_existing=True)
+
+        return {"success": f"File '{safe_name}' uploaded and indexed successfully!"}
+
+    except HTTPException:
+        raise
     except Exception as e:
-        logging.error(f"Error in upload_file: {e}")
-        return jsonify({"error": str(e)}), 500
+        import traceback as _tb
+        logging.error(f"Error in upload_file: {e}\n{_tb.format_exc()}")
+        return JSONResponse(content={"error": str(e)}, status_code=500)
 
 
-@app.route('/query', methods=['POST'])
-def get_answer():
-    session_id = _get_session_id()
+@app.post("/query")
+async def get_answer(request: Request, body: QueryRequest):
+    session_id = _get_session_id(request)
     hashed_sid = get_security().hash_session_id(session_id)
     start = time.time()
+    raw_query = body.query
     error_str = None
 
-    try:
-        data = request.json or {}
-        raw_query = data.get("query", "")
+    # Resolve active API key: request body -> header -> session -> environment
+    custom_key = (
+        (body.api_key or "").strip()
+        or request.headers.get("x-groq-api-key", "").strip()
+        or request.session.get("custom_groq_api_key", "").strip()
+        or os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
+    )
 
+    if not custom_key:
+        return JSONResponse(
+            content={"error": "No API Key found. Please enter your LLM API key in the configuration bar above to ask questions."},
+            status_code=400,
+        )
+
+    # Build active gateway for this key
+    active_gateway = LLMGateway(api_key=custom_key)
+
+    try:
         # ── 1. Security ───────────────────────────────────────────────
         clean_query = get_security().sanitise_input(raw_query)
         ok, sec_reason = get_security().scan_for_injection(clean_query)
         if not ok:
             logging.warning(f"Security block [{hashed_sid}]: {sec_reason}")
-            return jsonify(get_security().get_blocked_response(sec_reason)), 400
+            return JSONResponse(
+                content=get_security().get_blocked_response(sec_reason),
+                status_code=400,
+            )
 
         # ── 2. Memory ─────────────────────────────────────────────────
         chat_history = get_memory().get_history(session_id)
@@ -188,10 +344,15 @@ def get_answer():
             safe_query = get_guardrails().check_input(clean_query)
         except GuardrailViolation as gv:
             logging.warning(f"Guardrail input block [{hashed_sid}]: {gv}")
-            return jsonify(get_guardrails().get_violation_response(str(gv))), 400
+            return JSONResponse(
+                content=get_guardrails().get_violation_response(str(gv)),
+                status_code=400,
+            )
 
         # ── 4. Prediction pipeline ─────────────────────────────────────
-        result = get_prediction_pipeline().predict(safe_query, chat_history=chat_history)
+        result = get_prediction_pipeline().predict(
+            safe_query, chat_history=chat_history, gateway=active_gateway
+        )
         raw_answer = result.get("answer", "")
         sources    = result.get("sources", [])
         meta       = result.get("_meta", {})
@@ -217,7 +378,9 @@ def get_answer():
         eval_scores = {}
         if sources:
             try:
-                eval_scores = get_evaluator().evaluate_single(safe_query, safe_answer, context_text)
+                eval_scores = get_evaluator().evaluate_single(
+                    safe_query, safe_answer, context_text, gateway=active_gateway
+                )
             except Exception as ee:
                 logging.warning(f"Live LLM evaluation scoring failed: {ee}")
 
@@ -230,62 +393,85 @@ def get_answer():
             latency=latency,
             num_docs=meta.get("num_docs", len(sources)),
             avg_score=meta.get("avg_score", 0.0),
-            eval_scores=eval_scores
+            eval_scores=eval_scores,
         )
 
         # ── 9. Memory Storage ─────────────────────────────────────────
         get_memory().add_turn(session_id, "user",      safe_query)
         get_memory().add_turn(session_id, "assistant", safe_answer)
 
-        return jsonify({"answer": safe_answer, "sources": sources})
+        return {"answer": safe_answer, "sources": sources}
 
-    except Exception as e:
-        error_str = str(e)
+    except ValueError as ve:
+        error_str = str(ve)
         latency = time.time() - start
         get_observability().record_request(
             session_id=hashed_sid,
-            query=raw_query if 'raw_query' in dir() else "",
+            query=raw_query,
+            answer="",
+            latency=latency,
+            error=error_str,
+        )
+        logging.warning(f"Validation error in get_answer [{hashed_sid}]: {error_str}")
+        return JSONResponse(content={"error": error_str}, status_code=400)
+
+    except Exception as e:
+        error_str = str(e)
+        err_lower = error_str.lower()
+        if "401" in error_str or "invalid_api_key" in err_lower or "authenticationerror" in err_lower or "invalid api key" in err_lower:
+            error_str = "Invalid API Key: The key was rejected (401 Unauthorized). Please check or update your key in the settings above."
+            status_code = 400
+        else:
+            status_code = 500
+
+        latency = time.time() - start
+        get_observability().record_request(
+            session_id=hashed_sid,
+            query=raw_query,
             answer="",
             latency=latency,
             error=error_str,
         )
         logging.error(f"Error in get_answer [{hashed_sid}]: {e}")
-        return jsonify({"error": error_str}), 500
+        return JSONResponse(content={"error": error_str}, status_code=status_code)
 
 
-@app.route('/reset', methods=['POST'])
-def reset_database():
+@app.post("/reset")
+async def reset_database(request: Request):
     try:
-        session_id = _get_session_id()
+        session_id = _get_session_id(request)
         get_memory().clear(session_id)
 
-        persist_directory = os.path.join('data', 'vector_store')
+        persist_directory = os.path.join(BASE_DIR, "data", "vector_store")
         if os.path.exists(persist_directory):
-            import shutil
             shutil.rmtree(persist_directory)
             logging.info("Vector store deleted successfully.")
-            return jsonify({"success": "Database cleared successfully! You can now upload fresh documents."})
+            return {"success": "Database cleared successfully! You can now upload fresh documents."}
         else:
-            return jsonify({"success": "Database was already empty."})
+            return {"success": "Database was already empty."}
 
     except Exception as e:
         logging.error(f"Error in reset_database: {e}")
-        return jsonify({"error": f"Could not reset database: {str(e)}. It might be in use."}), 500
+        return JSONResponse(
+            content={"error": f"Could not reset database: {str(e)}. It might be in use."},
+            status_code=500,
+        )
 
 
-@app.route('/metrics', methods=['GET'])
-def metrics_summary():
+@app.get("/metrics")
+async def metrics_summary():
     try:
         summary = get_observability().get_summary(n=100)
-        return jsonify(summary)
+        return summary
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return JSONResponse(content={"error": str(e)}, status_code=500)
 
 
-# if __name__ == '__main__':
-#     port = int(os.environ.get("PORT", 5000))
-#     app.run(host='0.0.0.0', port=port)
-
-if __name__ == '__main__':
+# ------------------------------------------------------------------
+# Entry point
+# ------------------------------------------------------------------
+if __name__ == "__main__":
+    import uvicorn
+    host = os.environ.get("HOST", "127.0.0.1")   # use 0.0.0.0 in production (Docker/Render)
     port = int(os.environ.get("PORT", 10000))
-    app.run(host='0.0.0.0', port=port)
+    uvicorn.run("app:app", host=host, port=port, reload=False)

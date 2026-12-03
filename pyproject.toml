@@ -22,6 +22,7 @@ dependencies = [
     "pymupdf>=1.27.2.3",
     "pypdf>=6.10.2",
     "python-dotenv>=1.2.2",
+    "qdrant-client>=1.19.1",
     "sentence-transformers>=5.4.1",
     "typesense>=2.0.0",
 ]

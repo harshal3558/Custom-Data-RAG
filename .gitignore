@@ -136,6 +136,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 .cragenv
@@ -210,5 +212,10 @@ __marimo__/
 
 data/
 mlruns/
+mlruns_old_filestore/
+mlruns.db
+mlruns.db-*
+*.sqlite
+*.sqlite3
 logs/
 *.pdf

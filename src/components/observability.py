@@ -108,9 +108,20 @@ class ObservabilityLayer:
         """
         status = {}
 
-        # Vector store
+        # Vector store (Qdrant)
         vs_path = os.path.join("data", "vector_store")
         status["vector_store"] = "ok" if os.path.exists(vs_path) else "missing"
+
+        # Gateway check
+        try:
+            from src.components.gateway import LLMGateway
+            gw = LLMGateway()
+            if gw._api_key:
+                status["gateway"] = "ok"
+            else:
+                status["gateway"] = "missing_api_key"
+        except Exception as ge:
+            status["gateway"] = f"error: {ge}"
 
         # Audit log dir
         audit_path = os.path.join("logs", "audit")
